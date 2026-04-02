@@ -153,13 +153,13 @@ python inference/scripts/inference_psd.py \
   --group_offload
 ```
 
-**8 GB GPUs**: Use the NF4 quantized pipeline, which uses 4-bit quantized model weights. This achieves ~8 GB peak VRAM at 1280 resolution, and can be further reduced by lowering the resolution with group offload:
+**8 GB GPUs**: Use the NF4 quantized pipeline, which uses 4-bit quantized model weights. This achieves low VRAM usage at 1280 resolution, and can be further reduced by lowering the resolution:
 
 ```bash
 # Install bitsandbytes (one-time)
 pip install -r requirements-inference-bnb.txt
 
-# Run with NF4 quantization (default: group_offload on, depth resolution 720)
+# Run with NF4 quantization (depth resolution 720)
 python inference/scripts/inference_psd_quantized.py \
   --srcp assets/test_image.png \
   --save_to_psd
@@ -173,7 +173,12 @@ python inference/scripts/inference_psd_quantized.py \
 
 The quantized models are hosted on HuggingFace and downloaded automatically on first run. Quality is close to the full-precision model (PSNR ~30 dB, SSIM ~0.96 vs bf16 baseline).
 
-> **Note:** Group offload trades speed for VRAM savings (roughly 1.5x slower). NF4 quantization has minimal speed overhead but reduces model weight memory.
+> **Notes (NF4 stability):**
+> - During startup cache, if CUDA allocation fails (`CUBLAS_STATUS_ALLOC_FAILED`), the script automatically retries with CPU offload.
+> - For NF4 pipelines, `group_offload` is disabled internally due to known instability with bitsandbytes 4-bit modules on some GPUs/drivers.
+> - If you still hit device mismatch issues on low VRAM GPUs, prefer `--cpu_offload`.
+
+> **Performance note:** Group offload still helps bf16 pipelines at the cost of speed (roughly 1.5x slower). NF4 quantization reduces model weight memory significantly.
 
 ### Preparing the dataset for training (e.g., Live2D Parsing)
 
@@ -234,6 +239,9 @@ and occluded region inpainting.
 
 **2026-04-02**
 - Multiple memory optimizations; added suggestions for low-VRAM users (group offload, NF4 quantization).
+- NF4 robustness updates: prompt-embedding cache now uses lower peak memory strategy; startup cache retries with CPU offload on CUDA alloc failures.
+- Fixed CPU/GPU device alignment issues in LayerDiff/TransparentVAE paths when offload is enabled.
+- Disabled `group_offload` path for NF4 inference scripts due to bitsandbytes offload instability on some environments.
 
 ## Acknowledgements
 

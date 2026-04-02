@@ -90,10 +90,23 @@ def build_layerdiff_pipeline(args):
             pipeline.vae.to(dtype=torch.bfloat16, device='cuda')
             pipeline.trans_vae.to(dtype=torch.bfloat16, device='cuda')
             # Don't manually .to(cuda) quantized components -- bnb handles device placement
-            if getattr(args, 'group_offload', False):
-                pipeline.enable_group_offload('cuda', num_blocks_per_group=1)
-        # Cache tag embeddings and unload text encoders to save VRAM
-        pipeline.cache_tag_embeds()
+        # Cache tag embeddings and unload text encoders to save VRAM.
+        # NF4 text-encoder warmup can fail on low VRAM, so retry with CPU offload.
+        used_cpu_offload_for_cache = bool(args.cpu_offload)
+        try:
+            pipeline.cache_tag_embeds()
+        except RuntimeError as e:
+            msg = str(e)
+            if (not args.cpu_offload) and ('CUBLAS_STATUS_ALLOC_FAILED' in msg):
+                print('LayerDiff cache_tag_embeds hit CUBLAS alloc failure; retrying with model CPU offload...')
+                pipeline.enable_model_cpu_offload()
+                used_cpu_offload_for_cache = True
+                pipeline.cache_tag_embeds()
+            else:
+                raise
+
+        if (not used_cpu_offload_for_cache) and getattr(args, 'group_offload', False):
+            print('Warning: disabling group_offload for NF4 LayerDiff due to known bitsandbytes CUDA instability.')
 
     return pipeline
 
@@ -127,7 +140,7 @@ def build_marigold_pipeline(args):
            not getattr(marigold_pipe.text_encoder, 'quantization_method', None):
             marigold_pipe.text_encoder.to(device='cuda')
         if getattr(args, 'group_offload', False):
-            marigold_pipe.enable_group_offload('cuda', num_blocks_per_group=1)
+            print('Warning: disabling group_offload for NF4 Marigold due to known bitsandbytes CUDA instability.')
         marigold_pipe.cache_tag_embeds()
 
     return marigold_pipe
@@ -142,7 +155,14 @@ def run_layerdiff(pipeline, imgp, save_dir, seed, num_inference_steps, resolutio
     scale = pad_size[0] / resolution
     Image.fromarray(fullpage).save(osp.join(saved, 'src_img.png'))
 
-    rng = torch.Generator(device=pipeline.unet.device).manual_seed(seed)
+    gen_device = getattr(pipeline, '_execution_device', None)
+    if gen_device is None:
+        gen_device = pipeline.unet.device
+    if not isinstance(gen_device, torch.device):
+        gen_device = torch.device(gen_device)
+    if gen_device.type == 'cpu' and torch.cuda.is_available():
+        gen_device = torch.device('cuda')
+    rng = torch.Generator(device=gen_device).manual_seed(seed)
 
     # Body pass
     body_tag_list = ['front hair', 'back hair', 'head', 'neck', 'neckwear', 'topwear', 'handwear', 'bottomwear', 'legwear', 'footwear', 'tail', 'wings', 'objects']

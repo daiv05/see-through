@@ -139,10 +139,20 @@ class KDiffusionStableDiffusionXLPipeline(StableDiffusionXLImg2ImgPipeline):
     def do_classifier_free_guidance(self):
         return self._guidance_scale > 1 and self.unet.config.time_cond_proj_dim is None
 
+    def _get_runtime_device(self) -> torch.device:
+        device = getattr(self, '_execution_device', None)
+        if device is None:
+            device = self.unet.device
+        if not isinstance(device, torch.device):
+            device = torch.device(device)
+        if device.type == 'cpu' and torch.cuda.is_available():
+            device = torch.device('cuda')
+        return device
+
 
     @torch.inference_mode()
-    def encode_cropped_prompt_77tokens(self, prompt: str):
-        device = self.text_encoder.device
+    def encode_cropped_prompt_77tokens(self, prompt: Union[str, List[str]]):
+        device = self._get_runtime_device()
         tokenizers = [self.tokenizer, self.tokenizer_2]
         text_encoders = [self.text_encoder, self.text_encoder_2]
 
@@ -174,6 +184,19 @@ class KDiffusionStableDiffusionXLPipeline(StableDiffusionXLImg2ImgPipeline):
 
         return prompt_embeds, pooled_prompt_embeds
 
+    @torch.inference_mode()
+    def _encode_prompts_chunked(self, prompt_list: List[str], chunk_size: int = 1):
+        prompt_embeds_chunks = []
+        pooled_prompt_embeds_chunks = []
+
+        for start_idx in range(0, len(prompt_list), chunk_size):
+            chunk_prompts = prompt_list[start_idx: start_idx + chunk_size]
+            prompt_embeds, pooled_prompt_embeds = self.encode_cropped_prompt_77tokens(chunk_prompts)
+            prompt_embeds_chunks.append(prompt_embeds)
+            pooled_prompt_embeds_chunks.append(pooled_prompt_embeds)
+
+        return torch.cat(prompt_embeds_chunks), torch.cat(pooled_prompt_embeds_chunks)
+
     def encode_cropped_prompt_77tokens_cached(self, prompt: Union[str, List]):
         if isinstance(prompt, str):
             prompt = [prompt]
@@ -186,7 +209,8 @@ class KDiffusionStableDiffusionXLPipeline(StableDiffusionXLImg2ImgPipeline):
             else:
                 _cached_prompt_embeds[p] = self._cached_prompt_embeds[p]
         if len(input_prompts) > 0:
-            prompt_embeds, pooled_prompt_embeds = self.encode_cropped_prompt_77tokens(input_prompts)
+            # Use chunked prompt encoding to reduce peak memory for NF4 text encoders.
+            prompt_embeds, pooled_prompt_embeds = self._encode_prompts_chunked(input_prompts, chunk_size=1)
             for ii in range(len(input_prompts)):
                 _cached_prompt_embeds[input_prompts[ii]] = [prompt_embeds[[ii]].cpu(), pooled_prompt_embeds[[ii]].cpu()]
         
@@ -205,10 +229,10 @@ class KDiffusionStableDiffusionXLPipeline(StableDiffusionXLImg2ImgPipeline):
         if tag_version == 'v3' and len(self._cached_prompt_embeds) == 0:
             body_tag_list = ['front hair', 'back hair', 'head', 'neck', 'neckwear', 'topwear', 'handwear', 'bottomwear', 'legwear', 'footwear', 'tail', 'wings', 'objects']
             head_tag_list = ['headwear', 'face', 'irides', 'eyebrow', 'eyewhite', 'eyelash', 'eyewear', 'ears', 'earwear', 'nose', 'mouth']
-            prompt_embeds, pooled_prompt_embeds = self.encode_cropped_prompt_77tokens(body_tag_list)
+            prompt_embeds, pooled_prompt_embeds = self._encode_prompts_chunked(body_tag_list, chunk_size=1)
             for ii in range(len(body_tag_list)):
                 self._cached_prompt_embeds[body_tag_list[ii]] = [prompt_embeds[[ii]].cpu(), pooled_prompt_embeds[[ii]].cpu()]
-            prompt_embeds, pooled_prompt_embeds = self.encode_cropped_prompt_77tokens(head_tag_list)
+            prompt_embeds, pooled_prompt_embeds = self._encode_prompts_chunked(head_tag_list, chunk_size=1)
             for ii in range(len(head_tag_list)):
                 self._cached_prompt_embeds[head_tag_list[ii]] = [prompt_embeds[[ii]].cpu(), pooled_prompt_embeds[[ii]].cpu()]
         elif len(self._cached_prompt_embeds) == 0:
@@ -217,7 +241,7 @@ class KDiffusionStableDiffusionXLPipeline(StableDiffusionXLImg2ImgPipeline):
                 'neck', 'neckwear', 'topwear', 'handwear', 'bottomwear', 'legwear', 'footwear', 
                 'tail', 'wings', 'objects'
             ]
-            prompt_embeds, pooled_prompt_embeds = self.encode_cropped_prompt_77tokens(body_tag_list)
+            prompt_embeds, pooled_prompt_embeds = self._encode_prompts_chunked(body_tag_list, chunk_size=1)
             for ii in range(len(body_tag_list)):
                 self._cached_prompt_embeds[body_tag_list[ii]] = [prompt_embeds[[ii]].cpu(), pooled_prompt_embeds[[ii]].cpu()]
         else:
@@ -237,7 +261,7 @@ class KDiffusionStableDiffusionXLPipeline(StableDiffusionXLImg2ImgPipeline):
     def denoise_func(self, latents, add_text_embeds, add_time_ids, prompt_embeds, c_concat, num_inference_steps=50):
 
         # 4. Prepare timesteps
-        device = self.unet.device
+        device = self._get_runtime_device()
         timesteps, num_inference_steps = retrieve_timesteps(
             self.scheduler, num_inference_steps, device, timesteps=None, sigmas=None
         )
@@ -307,15 +331,15 @@ class KDiffusionStableDiffusionXLPipeline(StableDiffusionXLImg2ImgPipeline):
             group_index=None
     ):
 
-        device = self.unet.device
+        device = self._get_runtime_device()
         dtype = self.unet.dtype
 
         if fullpage is not None:
-            page_alpha = img2tensor(fullpage[..., -1] / 255., device=self.vae.device, dtype=self.vae.dtype)[0][..., None]
+            page_alpha = img2tensor(fullpage[..., -1] / 255., device=device, dtype=self.vae.dtype)[0][..., None]
             fullpage = fullpage[..., :3]
             c_concat = np.concatenate([np.full_like(fullpage[..., :1], fill_value=255), fullpage], axis=2)
             c_concat = img2tensor(c_concat, normalize=True)
-            c_concat = vae_encode(self.vae, self.trans_vae.encoder, c_concat, use_offset=False).to(device=device, dtype=dtype)
+            c_concat = vae_encode(self.vae, self.trans_vae.encoder, c_concat, use_offset=False, device=device).to(device=device, dtype=dtype)
             c_concat = c_concat.to(dtype=dtype)
 
         assert c_concat is not None
@@ -332,7 +356,7 @@ class KDiffusionStableDiffusionXLPipeline(StableDiffusionXLImg2ImgPipeline):
                 num_frames = len(prompt_embeds)
             
         if initial_latent is None:
-            initial_latent = torch.zeros((batch_size, 4, lh, lw), device=self.unet.device, dtype=self.unet.dtype)
+            initial_latent = torch.zeros((batch_size, 4, lh, lw), device=device, dtype=self.unet.dtype)
 
         if is_3d and c_concat.ndim == 4:
             c_concat = c_concat[:, None].expand(-1, num_frames, -1, -1, -1)
@@ -436,7 +460,7 @@ class KDiffusionStableDiffusionXLPipeline(StableDiffusionXLImg2ImgPipeline):
         if self.trans_vae is None:
             return latents
 
-        latents = latents.to(dtype=self.trans_vae.dtype, device=self.trans_vae.device) / self.vae.config.scaling_factor
+        latents = latents.to(dtype=self.trans_vae.dtype, device=device) / self.vae.config.scaling_factor
 
         vis_list = []
         res_list = []

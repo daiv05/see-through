@@ -235,8 +235,11 @@ class TransparentVAEDecoder(torch.nn.Module):
     @torch.no_grad()
     def forward(self, sd_vae, latent, return_type='numpy', rgb_cond=None, mask=None, return_rgb=False):
         pixel = sd_vae.decode(latent).sample
-        pixel = (pixel * 0.5 + 0.5).to(self.dtype)
-        latent = latent.to(self.dtype)
+        model_device = next(self.model.parameters()).device
+        pixel = (pixel * 0.5 + 0.5).to(device=model_device, dtype=self.dtype)
+        latent = latent.to(device=model_device, dtype=self.dtype)
+        if mask is not None:
+            mask = mask.to(device=model_device, dtype=self.dtype)
         result_list = []
         vis_list = []
 
@@ -337,8 +340,10 @@ class TransparentVAE(ModelMixin, ConfigMixin):
 
 
 @torch.inference_mode()
-def vae_encode(vae, trans_vae_encoder: TransparentVAEEncoder, argb_tensor: torch.Tensor, use_offset=True, scale=True) -> torch.Tensor:
-    latent = trans_vae_encoder.encode(argb_tensor.to(dtype=vae.dtype, device=vae.device), vae, use_offset=use_offset)
+def vae_encode(vae, trans_vae_encoder: TransparentVAEEncoder, argb_tensor: torch.Tensor, use_offset=True, scale=True, device=None) -> torch.Tensor:
+    if device is None:
+        device = vae.device
+    latent = trans_vae_encoder.encode(argb_tensor.to(dtype=vae.dtype, device=device), vae, use_offset=use_offset)
     if scale:
         latent = latent * vae.config.scaling_factor
     return latent
